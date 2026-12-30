@@ -196,10 +196,36 @@
 ;; Legacy shim coverage — get-config / configure! / reset-config!
 ;; =============================================================================
 
+;; The shims resolve against the REAL process env (System/getenv). A dev or
+;; gate shell that exports MILVUS_TRANSPORT=http (the hive's own Milvus
+;; setup does) turned the `:grpc` default into `:http` here. Pin the shims
+;; to a mock env through the documented test seam, so these tests assert
+;; the shim's semantics and not the caller's shell.
+(def ^:dynamic *shim-env* {})
+
+(defn- with-mock-env-resolver [f]
+  (let [orig config/resolve-MilvusClientConfig
+        env  (fn [] {:env-fn #(get *shim-env* %)})]
+    (with-redefs [config/resolve-MilvusClientConfig
+                  (fn ([]       (orig {} (env)))
+                      ([o]      (orig o (env)))
+                      ([o opts] (orig o opts)))]
+      (f))))
+
 (use-fixtures :each
   (fn [f]
     (config/reset-config!)
-    (try (f) (finally (config/reset-config!)))))
+    (try (with-mock-env-resolver f) (finally (config/reset-config!)))))
+
+(deftest shim-reads-env-for-untouched-fields
+  (testing "get-config resolves untouched env-sourced fields from the env"
+    (binding [*shim-env* {"MILVUS_TRANSPORT" "http"}]
+      (config/configure! {:host "shimmed"})
+      (is (= :http (:transport (config/get-config)))
+          "MILVUS_TRANSPORT=http in the env reaches the shim")
+      (config/configure! {:transport :grpc})
+      (is (= :grpc (:transport (config/get-config)))
+          "a configure! override beats the env"))))
 
 (deftest configure-shim-merges-overrides
   (testing "configure! merges into session overrides; get-config resolves"
@@ -218,12 +244,9 @@
     (config/configure! {:host "transient"})
     (is (= "transient" (:host (config/get-config))))
     (config/reset-config!)
-    ;; Default for :host with no env → "localhost". May be overridden by
-    ;; a real MILVUS_HOST env var in the dev shell — guard with `or`.
-    (let [host (:host (config/get-config))]
-      (is (or (= "localhost" host)
-              (some? host))
-          "post-reset host comes from env or default, not the prior override"))))
+    ;; The fixture pins the env to {}, so the default is the only source.
+    (is (= "localhost" (:host (config/get-config)))
+        "post-reset host comes from the default, not the prior override")))
 
 (deftest with-redefs-on-resolver-is-supported-test-seam
   (testing "with-redefs on resolve-MilvusClientConfig is the recommended hook"
